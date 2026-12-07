@@ -15,12 +15,16 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
+    private var txHost: String = "192.168.4.1"
+    private var txPort: Int = 45454
     private val projection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             val i = Intent(this, AudioBridgeService::class.java).apply {
                 action = AudioBridgeService.START_TX
                 putExtra(AudioBridgeService.EXTRA_RESULT, result.resultCode)
                 putExtra(AudioBridgeService.EXTRA_DATA, result.data)
+                putExtra(AudioBridgeService.EXTRA_HOST, txHost)
+                putExtra(AudioBridgeService.EXTRA_PORT, txPort)
             }
             ContextCompat.startForegroundService(this, i)
         }
@@ -40,12 +44,14 @@ class MainActivity : ComponentActivity() {
                         FilterChip(selected = role == "TX", onClick = { role = "TX" }, label = { Text("Передатчик") })
                         FilterChip(selected = role == "RX", onClick = { role = "RX" }, label = { Text("Приёмник") })
                     }
-                    OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("IP передатчика / приёмника") }, singleLine = true)
+                    OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("IP приёмника (на TX) / передатчика (на RX)") }, singleLine = true)
                     OutlinedTextField(value = port, onValueChange = { port = it.filter(Char::isDigit).take(5) }, label = { Text("UDP-порт") }, singleLine = true)
                     Button(onClick = {
                         status = "Запуск…"
                         if (role == "TX") {
                             val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                            txHost = ip
+                            txPort = port.toIntOrNull() ?: 45454
                             projection.launch(mgr.createScreenCaptureIntent())
                         } else {
                             val i = Intent(this@MainActivity, AudioBridgeService::class.java).apply {
