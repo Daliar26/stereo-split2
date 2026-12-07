@@ -23,15 +23,10 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      # GitHub-hosted Ubuntu runners already include Android command-line tools.
-      # Do not use android-actions/setup-android here: its legacy "tools" package
-      # is no longer published by Google's SDK repository and causes setup to fail.
-      - name: Install Android SDK packages
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          set +o pipefail
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
 
       - name: Unit tests
         run: gradle testDebugUnitTest
