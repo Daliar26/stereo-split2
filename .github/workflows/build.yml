@@ -29,6 +29,7 @@ jobs:
       - name: Install Android SDK packages
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
+          set +o pipefail
           yes | sdkmanager --licenses >/dev/null
           sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
 
