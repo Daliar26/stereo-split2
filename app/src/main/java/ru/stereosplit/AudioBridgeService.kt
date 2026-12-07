@@ -1,135 +1,199 @@
 package ru.stereosplit
 
-import android.app.*
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
 import android.content.Intent
-import android.media.*
+import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
-import kotlinx.coroutines.*
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.zip.CRC32
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import ru.stereosplit.audio.Receiver
+import ru.stereosplit.audio.Transmitter
+import ru.stereosplit.core.AudioFormatSpec
+import ru.stereosplit.core.ChannelMode
+import ru.stereosplit.net.Discovery
+import ru.stereosplit.net.localIpv4
 
 class AudioBridgeService : Service() {
     companion object {
-        const val START_TX = "ru.stereosplit.START_TX"
-        const val START_RX = "ru.stereosplit.START_RX"
-        const val EXTRA_RESULT = "resultCode"
-        const val EXTRA_DATA = "projectionData"
+        const val ACTION_START_TX = "ru.stereosplit.START_TX"
+        const val ACTION_START_RX = "ru.stereosplit.START_RX"
+        const val ACTION_UPDATE_RX = "ru.stereosplit.UPDATE_RX"
+        const val ACTION_STOP = "ru.stereosplit.STOP"
+        const val EXTRA_RESULT_CODE = "resultCode"
+        const val EXTRA_PROJECTION_DATA = "projectionData"
         const val EXTRA_HOST = "host"
-        const val EXTRA_PORT = "port"
-        private const val CHANNEL = "stereosplit_audio"
-        private const val SAMPLE_RATE = 48000
-        private const val HEADER = 24
+        const val EXTRA_CHANNEL = "channel"
+        const val EXTRA_CALIBRATION_MS = "calibrationMs"
+
+        /** Playout delay stamped on each TX block. Must exceed Wi-Fi delivery plus calibration headroom. */
+        const val TX_PLAYOUT_DELAY_US = 250_000L
+
+        private const val CHANNEL_ID = "stereosplit_audio"
+        private const val NOTIFICATION_ID = 7
     }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var running = AtomicBoolean(false)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var projection: MediaProjection? = null
+    private var transmitter: Transmitter? = null
+    private var receiver: Receiver? = null
+    private var discovery: Discovery? = null
+    private var statsJob: Job? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        createChannel()
-        val notification = Notification.Builder(this, CHANNEL).setContentTitle("StereoSplit")
-            .setContentText("Аудиомост активен").setSmallIcon(android.R.drawable.ic_media_play).build()
-        startForeground(7, notification)
         when (intent?.action) {
-            START_TX -> {
-                val data = getProjectionData(intent)
-                if (data != null) {
-                    val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    projection = mgr.getMediaProjection(intent.getIntExtra(EXTRA_RESULT, Activity.RESULT_CANCELED), data)
-                    startTx(intent.getStringExtra(EXTRA_HOST) ?: "192.168.4.1", intent.getIntExtra(EXTRA_PORT, 45454))
-                } else stopSelf()
-            }
-            START_RX -> startRx(intent.getStringExtra(EXTRA_HOST) ?: "192.168.4.1", intent.getIntExtra(EXTRA_PORT, 45454))
+            ACTION_START_TX -> startTx(intent)
+            ACTION_START_RX -> startRx(intent)
+            ACTION_UPDATE_RX -> updateRx(intent)
+            ACTION_STOP -> stopAll()
         }
         return START_NOT_STICKY
     }
 
+    private fun startTx(intent: Intent) {
+        if (transmitter != null || receiver != null) return
+        // Must call startForeground before getMediaProjection on Android 14+.
+        goForeground("Передача звука", ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        val data = projectionData(intent)
+        if (data == null || resultCode != Activity.RESULT_OK) {
+            fail("Захват звука не получен")
+            return
+        }
+        val proj = try {
+            (getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager)
+                .getMediaProjection(resultCode, data)
+        } catch (e: Exception) {
+            fail("MediaProjection: ${e.message}")
+            return
+        }
+        projection = proj
+        proj.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopAll()
+            }
+        }, null)
+
+        val tx = Transmitter(proj, TX_PLAYOUT_DELAY_US)
+        try {
+            tx.start()
+        } catch (e: Exception) {
+            fail("Не удалось начать захват: ${e.message}")
+            return
+        }
+        transmitter = tx
+        discovery = Discovery(this).also { it.register(AudioFormatSpec.DEFAULT_PORT) }
+        StereoState.update { UiState(running = true, role = Role.TX, localIp = localIpv4()) }
+        startStats()
+    }
+
+    private fun startRx(intent: Intent) {
+        if (transmitter != null || receiver != null) return
+        goForeground("Приём звука", ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        val host = intent.getStringExtra(EXTRA_HOST).orEmpty().trim()
+        if (host.isEmpty()) {
+            fail("Укажите IP передатчика")
+            return
+        }
+        val rx = Receiver(host, channelFrom(intent), calibrationFrom(intent))
+        try {
+            rx.start()
+        } catch (e: Exception) {
+            fail("Не удалось открыть аудио или порт: ${e.message}")
+            return
+        }
+        receiver = rx
+        StereoState.update { UiState(running = true, role = Role.RX) }
+        startStats()
+    }
+
+    private fun updateRx(intent: Intent) {
+        val rx = receiver ?: return
+        rx.channelMode = channelFrom(intent)
+        rx.calibrationUs = calibrationFrom(intent)
+    }
+
+    private fun channelFrom(intent: Intent): ChannelMode =
+        runCatching { ChannelMode.valueOf(intent.getStringExtra(EXTRA_CHANNEL) ?: "") }
+            .getOrDefault(ChannelMode.STEREO)
+
+    private fun calibrationFrom(intent: Intent): Long =
+        intent.getIntExtra(EXTRA_CALIBRATION_MS, 0) * 1_000L
+
+    private fun goForeground(text: String, type: Int) {
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "StereoSplit", NotificationManager.IMPORTANCE_LOW)
+        )
+        val notification = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("StereoSplit")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setOngoing(true)
+            .build()
+        startForeground(NOTIFICATION_ID, notification, type)
+    }
+
+    private fun startStats() {
+        statsJob?.cancel()
+        statsJob = scope.launch {
+            while (isActive) {
+                val tx = transmitter?.stats()
+                val rx = receiver?.stats()
+                StereoState.update { it.copy(tx = tx, rx = rx) }
+                delay(500)
+            }
+        }
+    }
+
+    private fun fail(message: String) {
+        StereoState.update { it.copy(error = message) }
+        stopAll()
+    }
+
+    private fun stopAll() {
+        statsJob?.cancel()
+        statsJob = null
+        val tx = transmitter
+        val rx = receiver
+        val proj = projection
+        transmitter = null
+        receiver = null
+        projection = null
+        discovery?.unregister()
+        discovery = null
+        // Blocking teardown runs off the main thread.
+        Thread {
+            tx?.stop()
+            rx?.stop()
+            proj?.stop()
+        }.start()
+        StereoState.update { it.copy(running = false, role = Role.NONE, tx = null, rx = null) }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     @Suppress("DEPRECATION")
-    private fun getProjectionData(intent: Intent): Intent? {
-        return if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
-        else intent.getParcelableExtra(EXTRA_DATA)
-    }
+    private fun projectionData(intent: Intent): Intent? =
+        if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+        else intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
 
-    private fun startTx(host: String, port: Int) {
-        if (!running.compareAndSet(false, true)) return
-        scope.launch {
-            try {
-                val p = projection ?: return@launch
-                val config = AudioPlaybackCaptureConfiguration.Builder(p)
-                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                    .addMatchingUsage(AudioAttributes.USAGE_GAME).build()
-                val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(8192)
-                val record = AudioRecord.Builder().setAudioFormat(AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(min * 2).setAudioPlaybackCaptureConfig(config).build()
-                val socket = DatagramSocket()
-                val address = InetAddress.getByName(host)
-                val bytes = ByteArray(4096)
-                var seq = 0L
-                record.startRecording()
-                while (running.get()) {
-                    val n = record.read(bytes, 0, bytes.size)
-                    if (n > 0) {
-                        val payload = bytes.copyOf(n)
-                        val crc = CRC32().apply { update(payload) }.value.toInt()
-                        val packet = ByteBuffer.allocate(HEADER + n).order(ByteOrder.BIG_ENDIAN)
-                            .putInt(0x5353504C).putLong(seq++).putLong(System.nanoTime()).putInt(crc).put(payload).array()
-                        socket.send(DatagramPacket(packet, packet.size, address, port))
-                    }
-                }
-                record.stop(); record.release(); socket.close()
-            } catch (_: Exception) { stopSelf() }
-        }
-    }
-
-    private fun startRx(host: String, port: Int) {
-        if (!running.compareAndSet(false, true)) return
-        scope.launch {
-            var socket: DatagramSocket? = null
-            var track: AudioTrack? = null
-            try {
-                socket = DatagramSocket(port)
-                val min = AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(8192)
-                track = AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                    .setAudioFormat(AudioFormat.Builder().setSampleRate(SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(min * 2).setTransferMode(AudioTrack.MODE_STREAM).build()
-                track.play()
-                val buffer = ByteArray(65507)
-                while (running.get()) {
-                    val packet = DatagramPacket(buffer, buffer.size)
-                    socket.receive(packet)
-                    if (packet.length <= HEADER) continue
-                    val bb = ByteBuffer.wrap(packet.data, packet.offset, packet.length).order(ByteOrder.BIG_ENDIAN)
-                    if (bb.int != 0x5353504C) continue
-                    bb.long; bb.long
-                    val crc = bb.int
-                    val pcm = ByteArray(packet.length - HEADER)
-                    bb.get(pcm)
-                    if (CRC32().apply { update(pcm) }.value.toInt() == crc) track.write(pcm, 0, pcm.size)
-                }
-            } catch (_: Exception) { if (running.get()) stopSelf() }
-            finally { track?.pause(); track?.flush(); track?.release(); socket?.close() }
-        }
-    }
-
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(NotificationChannel(CHANNEL, "StereoSplit", NotificationManager.IMPORTANCE_LOW))
-        }
-    }
     override fun onDestroy() {
-        running.set(false)
         scope.cancel()
-        projection?.stop()
+        discovery?.unregister()
         super.onDestroy()
     }
 }
