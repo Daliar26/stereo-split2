@@ -40,7 +40,7 @@ class AudioBridgeService : Service() {
         startForeground(7, notification)
         when (intent?.action) {
             START_TX -> {
-                val data = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(EXTRA_DATA, Intent::class.java) else @Suppress("DEPRECATION") intent.getParcelableExtra(EXTRA_DATA)
+                val data = getProjectionData(intent)
                 if (data != null) {
                     val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                     projection = mgr.getMediaProjection(intent.getIntExtra(EXTRA_RESULT, Activity.RESULT_CANCELED), data)
@@ -50,6 +50,12 @@ class AudioBridgeService : Service() {
             START_RX -> startRx(intent.getStringExtra(EXTRA_HOST) ?: "192.168.4.1", intent.getIntExtra(EXTRA_PORT, 45454))
         }
         return START_NOT_STICKY
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getProjectionData(intent: Intent): Intent? {
+        return if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+        else intent.getParcelableExtra(EXTRA_DATA)
     }
 
     private fun startTx(host: String, port: Int) {
