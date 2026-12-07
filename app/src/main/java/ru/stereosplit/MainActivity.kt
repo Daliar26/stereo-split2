@@ -1,6 +1,8 @@
 package ru.stereosplit
 
 import android.app.Activity
+import android.Manifest
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
@@ -17,6 +19,13 @@ import androidx.core.content.ContextCompat
 class MainActivity : ComponentActivity() {
     private var txHost: String = "192.168.4.1"
     private var txPort: Int = 45454
+    private val audioPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) requestProjection()
+    }
+    private fun requestProjection() {
+        val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projection.launch(mgr.createScreenCaptureIntent())
+    }
     private val projection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             val i = Intent(this, AudioBridgeService::class.java).apply {
@@ -49,10 +58,13 @@ class MainActivity : ComponentActivity() {
                     Button(onClick = {
                         status = "Запуск…"
                         if (role == "TX") {
-                            val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                             txHost = ip
                             txPort = port.toIntOrNull() ?: 45454
-                            projection.launch(mgr.createScreenCaptureIntent())
+                            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                requestProjection()
+                            } else {
+                                audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+                            }
                         } else {
                             val i = Intent(this@MainActivity, AudioBridgeService::class.java).apply {
                                 action = AudioBridgeService.START_RX
